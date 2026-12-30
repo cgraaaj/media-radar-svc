@@ -3,11 +3,18 @@ const MediaService = require('../services/MediaService');
 const ResponseCache = require('../helpers/responseCache');
 const { applyTierHeaders } = require('../helpers/cacheHeaders');
 
-// Accept hot / cold / warm from query string. `warm` = hot ∪ cold merged view.
+// Accept hot / cold from query string.
 function sanitizeTier(raw, fallback) {
   if (!raw) return fallback;
   const t = String(raw).toLowerCase();
-  return (t === 'hot' || t === 'cold' || t === 'warm') ? t : fallback;
+  return (t === 'hot' || t === 'cold') ? t : fallback;
+}
+
+// Quality group filter: 'best' (HD/UHD), 'other' (everything else), or null.
+function sanitizeQuality(raw) {
+  if (!raw) return null;
+  const q = String(raw).toLowerCase();
+  return (q === 'best' || q === 'other') ? q : null;
 }
 
 // Default source filter when the caller doesn't pass `?source=`.
@@ -39,14 +46,15 @@ const responseCache = new ResponseCache({
 });
 
 class MovieController {
-  // Get movies with pagination (default tier: COLD = "all" catalog)
+  // Get movies with pagination (default tier: HOT = "Latest" catalog)
   async getMovies(req, res) {
     try {
       const page = parseInt(req.query.page) || 1;
       const limit = parseInt(req.query.limit) || 20;
       const language = req.query.language || null;
       const source = resolveSource(req.query.source);
-      const tier = sanitizeTier(req.query.tier, 'cold');
+      const tier = sanitizeTier(req.query.tier, 'hot');
+      const quality = sanitizeQuality(req.query.quality);
       const bypassCache = req.query.noCache === '1' || req.headers['cache-control'] === 'no-cache';
       // The UI consolidated "Top Releases" + "Recently Added" + catalog into a
       // single grid (see App.js TIER_COPY comment). Excluding top releases by
@@ -56,13 +64,14 @@ class MovieController {
       const excludeTopReleases =
         req.query.excludeTopReleases === '1' || req.query.excludeTopReleases === 'true';
 
-      console.log(`Movie API request - Page: ${page}, Limit: ${limit}, Tier: ${tier}${language ? `, Language: ${language}` : ''}${source ? `, Source: ${source}` : ''}${excludeTopReleases ? ', excludeTopReleases=true' : ''}`);
+      console.log(`Movie API request - Page: ${page}, Limit: ${limit}, Tier: ${tier}${language ? `, Language: ${language}` : ''}${source ? `, Source: ${source}` : ''}${quality ? `, Quality: ${quality}` : ''}${excludeTopReleases ? ', excludeTopReleases=true' : ''}`);
 
       const startTime = Date.now();
       const result = await MediaModel.getMediaByType('movies', page, limit, {
         excludeTopReleases,
         language,
         source,
+        quality,
         tier,
       });
 
@@ -71,7 +80,7 @@ class MovieController {
       const version = result.metadata?.cacheMetadata?.lastUpdated;
 
       const rcKey = ResponseCache.buildKey('movies:list', {
-        page, limit, language, source, tier: effectiveTier, exTop: excludeTopReleases ? 1 : 0, v: version,
+        page, limit, language, source, quality, tier: effectiveTier, exTop: excludeTopReleases ? 1 : 0, v: version,
       });
 
       // Loader runs the expensive bit: TMDB/OMDB enrichment.
@@ -170,17 +179,18 @@ class MovieController {
       const limit = parseInt(req.query.limit) || 20;
       const source = resolveSource(req.query.source);
       const tier = sanitizeTier(req.query.tier, 'cold');
+      const quality = sanitizeQuality(req.query.quality);
       const bypassCache = req.query.noCache === '1' || req.headers['cache-control'] === 'no-cache';
 
       console.log(`🔍 Movie search request - Query: "${query}", Page: ${page}, Limit: ${limit}, Tier: ${tier}${source ? `, Source: ${source}` : ''}`);
 
       const startTime = Date.now();
-      const result = await MediaModel.searchMedia('movies', query, page, limit, { source, tier });
+      const result = await MediaModel.searchMedia('movies', query, page, limit, { source, quality, tier });
 
       const effectiveTier = result.metadata?.tier || tier;
       const cacheKey = result.metadata?.cacheKey;
       const version = result.metadata?.cacheMetadata?.lastUpdated;
-      const rcKey = ResponseCache.buildKey('movies:search', { q: query, page, limit, source, tier: effectiveTier, v: version });
+      const rcKey = ResponseCache.buildKey('movies:search', { q: query, page, limit, source, quality, tier: effectiveTier, v: version });
 
       const loader = async () => {
         const transformedMovies = await MediaService.transformMediaEntries(

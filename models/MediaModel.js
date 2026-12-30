@@ -11,7 +11,7 @@ const { isTvTitle, TV_FRANCHISE_RE } = require('../helpers/tvFranchises');
 //         type: "movie",
 //         year: 2025,
 //         posterUrl: "https://…",
-//         sources: ["hdhub4u" | "1tamilmv", …],
+//         sources: ["1tamilmv"],
 //         firstSeenAt, lastUpdatedAt,
 //         qualities: {
 //           "4k" | "1080p" | "720p" | "480p": {
@@ -32,8 +32,19 @@ const { isTvTitle, TV_FRANCHISE_RE } = require('../helpers/tvFranchises');
 // break running deployments.
 // ---------------------------------------------------------------------------
 
-const SUPPORTED_SOURCES = ['hdhub4u', '1tamilmv'];
+const SUPPORTED_SOURCES = ['1tamilmv'];
 const QUALITY_ORDER = { '4k': 4, '1080p': 3, '720p': 2, '480p': 1, 'others': 0 };
+
+// "Best" quality group = HD / UHD release tiers. Anything else (480p,
+// SD, 'others', unknown) falls in the "other" group. Classification is by
+// key name so new HD/UHD spellings are picked up automatically.
+const QUALITY_GROUPS = { best: 'best', other: 'other' };
+function qualityGroupOf(quality) {
+  const q = String(quality || '').toLowerCase().trim();
+  if (!q) return 'other';
+  // Contains-based: any key name carrying HD / UHD / a resolution token wins.
+  return /(4k|uhd|2160p|1080p|720p|fhd|hd)/.test(q) ? 'best' : 'other';
+}
 
 // ---------------------------------------------------------------------------
 // Cache tiering (hot / cold)
@@ -51,10 +62,7 @@ const CACHE_KEYS = {
   cold: 'media_radar_cache:cold',
   legacy: 'media_radar_cache',
 };
-// `warm` is a virtual tier composed by the app as hot ∪ cold dedup'd.
-// It has no dedicated Redis key.
-const VIRTUAL_TIERS = new Set(['warm']);
-const VALID_TIERS = new Set(['hot', 'cold', 'legacy', 'warm']);
+const VALID_TIERS = new Set(['hot', 'cold', 'legacy']);
 const BLOB_MEMO_TTL_MS = 5 * 1000; // tiny in-process memo to avoid reparsing ~2MB JSON on every request
 
 class MediaModel {
@@ -76,7 +84,7 @@ class MediaModel {
     });
   }
 
-  /** Resolve an incoming tier hint to one of `hot|cold|legacy|warm`. */
+  /** Resolve an incoming tier hint to one of `hot|cold|legacy`. */
   resolveTier(tier, fallback = 'cold') {
     if (!tier) return fallback;
     const t = String(tier).toLowerCase();
@@ -85,7 +93,6 @@ class MediaModel {
 
   cacheKeyForTier(tier) {
     const resolved = this.resolveTier(tier);
-    if (resolved === 'warm') return 'media_radar_cache:warm'; // virtual
     return CACHE_KEYS[resolved] || CACHE_KEYS.legacy;
   }
 
@@ -219,24 +226,44 @@ class MediaModel {
     return out;
   }
 
-  /** Unique id used for de-duplication across source+kind. */
+  /**
+   * Unique id used for de-duplication across source+kind.
+   *
+   * Torrents must NOT key on the full URL: 1tamilmv rotates forum TLDs
+   * (.haus / .solar / …) and re-posts the same release under a new
+   * attachment.php?id=, so a host+query key keeps near-identical rows.
+   * Prefer the numeric attachment id; otherwise path+query without host.
+   */
   fileDedupId(file) {
     if (!file || typeof file !== 'object') return null;
-    if (file.kind === 'magnet' && file.magnet) {
-      const m = file.magnet.match(/btih:([a-fA-F0-9]{40})/i);
+    const magnetUri = file.magnet || file.magnetLink || file.magnet_link || '';
+    if ((file.kind === 'magnet' || !file.kind) && magnetUri) {
+      const m = magnetUri.match(/btih:([a-fA-F0-9]{40})/i);
       if (m) return `magnet:${m[1].toLowerCase()}`;
     }
     if (file.kind === 'torrent' && file.torrentUrl) {
-      return `torrent:${file.torrentUrl}`;
+      return `torrent:${this.normalizeTorrentIdentity(file.torrentUrl)}`;
     }
     if (file.kind === 'direct') {
       return `direct:${file.finalUrl || file.originalUrl || file.href || file.filename || ''}`;
     }
     // Legacy fallback (pre-v3 schema)
-    const magnet = file.magnetLink || file.magnet_link || '';
-    const m = magnet.match(/btih:([a-fA-F0-9]{40})/i);
+    const m = magnetUri.match(/btih:([a-fA-F0-9]{40})/i);
     if (m) return `magnet:${m[1].toLowerCase()}`;
     return `legacy:${file.href || file.filename || JSON.stringify(file)}`;
+  }
+
+  /** Stable torrent identity: attachment id > path+query (host-agnostic). */
+  normalizeTorrentIdentity(torrentUrl) {
+    if (typeof torrentUrl !== 'string' || !torrentUrl) return '';
+    const att = torrentUrl.match(/[?&]id=(\d{4,})(?:&|$)/);
+    if (att) return `att:${att[1]}`;
+    try {
+      const u = new URL(torrentUrl);
+      return `${u.pathname}${u.search}`.toLowerCase();
+    } catch {
+      return torrentUrl.toLowerCase();
+    }
   }
 
   /** Total number of files across all qualities/kinds in an entry. */
@@ -265,9 +292,6 @@ class MediaModel {
    *          current `cold-radar:pg-materialize` behaviour — every entry
    *          lands with the same `lastUpdatedAt`).
    *
-   * HDHub4u URLs have no numeric post id, so their secondary score is 0 and
-   * they fall through to stable-sort insertion order, which reflects the
-   * scraper's homepage walk (already newest-first in practice).
    */
   computeRecencyScore(entry) {
     if (!entry || typeof entry !== 'object') return [0, 0];
@@ -288,9 +312,8 @@ class MediaModel {
         );
         if (ft > tsMs) tsMs = ft;
 
-        // Only mine numeric IDs out of 1tamilmv-shaped URLs. Direct/host
-        // URLs on hdhub4u also carry `id=<opaque>` with a base64 payload;
-        // the `\d+`-anchored regexes below intentionally skip those.
+        // Only mine numeric IDs out of 1tamilmv-shaped URLs; `\d+`-anchored
+        // regexes intentionally skip opaque `id=<base64>` params.
         const urls = [file.torrentUrl, file.postUrl];
         for (const u of urls) {
           if (typeof u !== 'string' || !u) continue;
@@ -310,6 +333,38 @@ class MediaModel {
       }
     }
     return [tsMs, monotonicId];
+  }
+
+  /**
+   * Release-year extracted from entry metadata or the display key.
+   * Used by the hot-tier sort so re-uploads of classics (Cellular 2004)
+   * don't outrank current theatrical drops when timestamps are clumped.
+   */
+  entryReleaseYear(displayKey, entry) {
+    const y = entry && (entry.year ?? entry.releaseYear);
+    if (typeof y === 'number' && y >= 1900 && y <= 2100) return y;
+    if (typeof y === 'string' && /^\d{4}$/.test(y)) return parseInt(y, 10);
+    if (typeof displayKey === 'string') {
+      const m = displayKey.match(/\((\d{4})\)\s*$/);
+      if (m) return parseInt(m[1], 10);
+    }
+    return 0;
+  }
+
+  /**
+   * Hot-tier year band: current + previous calendar year rank highest so
+   * "Latest" prefers new releases over archival re-uploads that happen to
+   * share a recent forum attachment id. Older titles still appear, just
+   * further down.
+   */
+  hotYearBand(year) {
+    if (!year) return 0;
+    const current = new Date().getFullYear();
+    const age = current - year;
+    if (age <= 0) return 3; // this year / future-dated keys
+    if (age === 1) return 2; // previous year
+    if (age <= 3) return 1;  // recent-ish
+    return 0;                // archive re-upload
   }
 
   /** Does `entry` contain anything from `source`? (Falls back to scanning files.) */
@@ -423,13 +478,6 @@ class MediaModel {
     }
 
     const resolved = this.resolveTier(tier);
-
-    // Virtual tier: merge hot ∪ cold on the fly. If one side is down the
-    // other is used as-is. Both sides memo'd individually so the union is
-    // cheap on repeated calls.
-    if (resolved === 'warm') {
-      return this._getWarmBlob();
-    }
 
     const order = resolved === 'hot'
       ? ['hot', 'cold', 'legacy']
@@ -617,188 +665,6 @@ class MediaModel {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Warm tier — app-side union of hot ∪ cold
-  //
-  // Semantics:
-  //   - movies / tvshows:    hot wins on title-key collisions for top-level
-  //                          wrapper metadata (type/year/posterUrl/sources),
-  //                          BUT qualities/files are unioned with dedup so we
-  //                          keep every link we know about.
-  //   - sections.oneTamilMv: hot's sections are preferred (they're the
-  //                          curated fresh list); cold's are only used when
-  //                          hot has none.
-  //   - metadata:            hot metadata is surfaced as the "primary" (it's
-  //                          freshest). Cold metadata is exposed under
-  //                          `metadata.coldOverlay` for diagnostics.
-  //
-  // Cost: one-time merge per ~5s (the blob memo window). Repeated warm reads
-  // within that window hit the memoized merge result.
-  // -------------------------------------------------------------------------
-  async _getWarmBlob() {
-    const memo = this._blobMemo.get('warm');
-    if (memo && (Date.now() - memo.ts) < BLOB_MEMO_TTL_MS) {
-      return memo.data;
-    }
-
-    // Fetch both tiers in parallel. Tolerate either side being down.
-    // Treat present-but-empty blobs as null so a failed hot run doesn't
-    // get unioned with cold and produce a misleading "hot present" stamp
-    // (and so __composition reports the truth: hot is not contributing).
-    const [hotRaw, coldRaw] = await Promise.all([
-      this._fetchBlobForTier('hot').catch(err => { console.warn('[warm] hot fetch failed:', err.message); return null; }),
-      this._fetchBlobForTier('cold').catch(err => { console.warn('[warm] cold fetch failed:', err.message); return null; }),
-    ]);
-    const hot = this._isBlobEmpty(hotRaw) ? null : hotRaw;
-    const cold = this._isBlobEmpty(coldRaw) ? null : coldRaw;
-    if (hotRaw && !hot) {
-      console.warn('[warm] hot blob present but empty - dropping from union');
-    }
-
-    if (!hot && !cold) {
-      // Try legacy as a last resort
-      const legacy = await this._fetchBlobForTier('legacy').catch(() => null);
-      if (!legacy) throw new Error('Warm tier unavailable: hot, cold, and legacy are all empty');
-      legacy.__tier = 'warm';
-      legacy.__cacheKey = 'media_radar_cache:warm';
-      legacy.__composition = { hot: false, cold: false, legacy: true };
-      return legacy;
-    }
-
-    const merged = this._mergeHotCold(hot, cold);
-    merged.__tier = 'warm';
-    merged.__cacheKey = 'media_radar_cache:warm';
-    merged.__composition = { hot: !!hot, cold: !!cold };
-
-    this._blobMemo.set('warm', { ts: Date.now(), data: merged });
-    return merged;
-  }
-
-  /**
-   * Merge two wrapper-shaped blobs. Null-safe. Deterministic (hot wins on
-   * scalar conflicts). Pure — never mutates inputs.
-   */
-  _mergeHotCold(hot, cold) {
-    if (!hot) return cold;
-    if (!cold) return hot;
-
-    const merged = {
-      movies: this._mergeMediaMap(hot.movies, cold.movies),
-      tvshows: this._mergeMediaMap(hot.tvshows, cold.tvshows),
-      sections: this._mergeSections(hot.sections, cold.sections),
-      metadata: {
-        ...(hot.metadata || {}),
-        mode: 'warm',
-        source: 'warm[hot ∪ cold]',
-        composedAt: new Date().toISOString(),
-        coldOverlay: cold.metadata || null,
-        hotOverlay: hot.metadata || null,
-        lastUpdated: this._laterOf(hot?.metadata?.lastUpdated, cold?.metadata?.lastUpdated),
-      },
-    };
-    return merged;
-  }
-
-  _laterOf(a, b) {
-    const ta = Date.parse(a || 0) || 0;
-    const tb = Date.parse(b || 0) || 0;
-    return ta >= tb ? (a || b) : (b || a);
-  }
-
-  _mergeSections(hotSections, coldSections) {
-    if (!hotSections && !coldSections) return undefined;
-    if (!hotSections) return coldSections;
-    if (!coldSections) return hotSections;
-    const out = { ...coldSections, ...hotSections }; // hot wins on key collision
-    if (hotSections.oneTamilMv || coldSections.oneTamilMv) {
-      out.oneTamilMv = { ...(coldSections.oneTamilMv || {}), ...(hotSections.oneTamilMv || {}) };
-    }
-    return out;
-  }
-
-  _mergeMediaMap(hotMap, coldMap) {
-    const out = {};
-    const keys = new Set([...Object.keys(hotMap || {}), ...Object.keys(coldMap || {})]);
-    for (const key of keys) {
-      const h = hotMap ? hotMap[key] : null;
-      const c = coldMap ? coldMap[key] : null;
-      if (h && !c) { out[key] = h; continue; }
-      if (c && !h) { out[key] = c; continue; }
-      out[key] = this._mergeEntry(h, c);
-    }
-    return out;
-  }
-
-  _mergeEntry(hot, cold) {
-    // Wrapper scalars: hot wins; but poster/year fall back to cold if hot is empty.
-    const wrapper = {
-      ...(cold || {}),
-      ...(hot || {}),
-      posterUrl: hot?.posterUrl || cold?.posterUrl,
-      year: hot?.year || cold?.year,
-      type: hot?.type || cold?.type,
-      sources: Array.from(new Set([...(hot?.sources || []), ...(cold?.sources || [])])),
-      firstSeenAt: this._earlierOf(hot?.firstSeenAt, cold?.firstSeenAt),
-      lastUpdatedAt: this._laterOf(hot?.lastUpdatedAt, cold?.lastUpdatedAt),
-      qualities: this._mergeQualityMaps(
-        this.getQualityMap(hot),
-        this.getQualityMap(cold)
-      ),
-    };
-    return wrapper;
-  }
-
-  _earlierOf(a, b) {
-    const ta = Date.parse(a || 0) || 0;
-    const tb = Date.parse(b || 0) || 0;
-    if (!ta) return b || a;
-    if (!tb) return a || b;
-    return ta <= tb ? a : b;
-  }
-
-  _mergeQualityMaps(hotQ, coldQ) {
-    const qualities = new Set([
-      ...Object.keys(hotQ || {}),
-      ...Object.keys(coldQ || {}),
-    ]);
-    const out = {};
-    for (const q of qualities) {
-      const hb = hotQ ? hotQ[q] : null;
-      const cb = coldQ ? coldQ[q] : null;
-      out[q] = this._mergeQualityBucket(hb, cb);
-    }
-    return out;
-  }
-
-  _mergeQualityBucket(hotBucket, coldBucket) {
-    // Normalise both sides to the new {direct,torrent,magnet} shape so the
-    // merge is uniform.
-    const norm = (bucket) => {
-      if (!bucket) return { direct: [], torrent: [], magnet: [] };
-      if (Array.isArray(bucket)) {
-        // Legacy flat array — bucket by kind if present, else direct.
-        const out = { direct: [], torrent: [], magnet: [] };
-        for (const f of bucket) {
-          const k = (f && f.kind) || 'direct';
-          (out[k] || out.direct).push(f);
-        }
-        return out;
-      }
-      return {
-        direct: Array.isArray(bucket.direct) ? bucket.direct : [],
-        torrent: Array.isArray(bucket.torrent) ? bucket.torrent : [],
-        magnet: Array.isArray(bucket.magnet) ? bucket.magnet : [],
-      };
-    };
-    const h = norm(hotBucket);
-    const c = norm(coldBucket);
-    return {
-      direct: this.deduplicateFiles([...h.direct, ...c.direct]),
-      torrent: this.deduplicateFiles([...h.torrent, ...c.torrent]),
-      magnet: this.deduplicateFiles([...h.magnet, ...c.magnet]),
-    };
-  }
-
   /** Expose which Redis keys are currently hydrated. Useful for health checks. */
   async describeTiers() {
     if (!db.isConnected()) return { connected: false, tiers: {}, breaker: this.breakerStatus() };
@@ -811,13 +677,6 @@ class MediaModel {
         out.tiers[tier] = { key, exists: false, error: err.message };
       }
     }
-    // Surface the virtual `warm` tier – it's "available" iff hot or cold is.
-    out.tiers.warm = {
-      key: 'media_radar_cache:warm (virtual)',
-      virtual: true,
-      exists: !!(out.tiers.hot?.exists || out.tiers.cold?.exists),
-      composedFrom: ['hot', 'cold'],
-    };
     return out;
   }
 
@@ -869,6 +728,7 @@ class MediaModel {
       excludeTopReleases = false,
       language = null,
       source = null,
+      quality = null, // 'best' | 'other' | 'all' | null
       tier = 'cold', // "all" / paginated catalog = COLD blob
     } = options;
 
@@ -937,6 +797,24 @@ class MediaModel {
       );
     }
 
+    // Step 5.5: Quality-group filter (Best = HD/UHD tiers, Other = rest).
+    // An entry matches if ANY quality bucket with at least one file belongs
+    // to the requested group; the entry itself is kept intact so the modal
+    // still shows every available quality.
+    if (quality && quality !== 'all') {
+      const want = QUALITY_GROUPS[String(quality).toLowerCase()];
+      if (want) {
+        filteredEntries = filteredEntries.filter(([, entry]) => {
+          const qmap = this.getQualityMap(entry) || {};
+          for (const [q, bucket] of Object.entries(qmap)) {
+            if (qualityGroupOf(q) !== want) continue;
+            if (this.flattenBucket(bucket).length > 0) return true;
+          }
+          return false;
+        });
+      }
+    }
+
     // Order by recency. The cold blob is materialized from Postgres in a
     // single batch (`cold-radar:pg-materialize`) which stamps every entry
     // with the *same* `lastUpdatedAt` / `firstSeenAt` / file `addedAt`, so
@@ -949,25 +827,35 @@ class MediaModel {
     //   - monotonicId: tiebreaker — max numeric forum attachment/topic id
     //                  mined from 1tamilmv URLs. Always increases over time
     //                  on the source site, so it cleanly orders a burst of
-    //                  tie-stamped rows. HDHub4u contributes 0 here and
-    //                  therefore falls through to stable-sort insertion
-    //                  order (its scraper already walks the homepage
-    //                  top-to-bottom, which is newest-first in practice).
+    //
+    // Hot tier adds a year-band primary key: when the scrape fails and
+    // preserve-on-empty materialises last-N PG rows, archival re-uploads
+    // (Cellular 2004) can share the same stamp / high attachment id as
+    // current drops. Prefer current/previous-year titles first so
+    // "Latest" matches user expectation (and the site's TOP RELEASES).
     //
     // Array.prototype.sort is stable in V8 (ES2019+), so ties are resolved
     // by the original Object.entries order — exactly the prior behaviour.
+    const resolvedTier = rawData && rawData.__tier
+      ? rawData.__tier
+      : this.resolveTier(tier);
+    const preferRecentYears = resolvedTier === 'hot';
     const scoreCache = new Map();
     const scoreOf = (key, entry) => {
       let s = scoreCache.get(key);
       if (!s) {
-        s = this.computeRecencyScore(entry);
+        const [tsMs, monotonicId] = this.computeRecencyScore(entry);
+        const year = this.entryReleaseYear(key, entry);
+        const yearBand = preferRecentYears ? this.hotYearBand(year) : 0;
+        s = [yearBand, tsMs, monotonicId];
         scoreCache.set(key, s);
       }
       return s;
     };
     filteredEntries.sort(([aKey, aEntry], [bKey, bEntry]) => {
-      const [aTs, aId] = scoreOf(aKey, aEntry);
-      const [bTs, bId] = scoreOf(bKey, bEntry);
+      const [aBand, aTs, aId] = scoreOf(aKey, aEntry);
+      const [bBand, bTs, bId] = scoreOf(bKey, bEntry);
+      if (bBand !== aBand) return bBand - aBand;
       if (bTs !== aTs) return bTs - aTs;
       return bId - aId;
     });
@@ -1047,12 +935,12 @@ class MediaModel {
   }
 
   async searchMedia(type, query, page = 1, limit = 20, options = {}) {
-    const { source = null, tier = 'cold' } = options;
-    const { entries } = await this.getMediaByType(type, 1, 10000, { source, tier });
+    const { source = null, quality = null, tier = 'cold' } = options;
+    const { entries } = await this.getMediaByType(type, 1, 10000, { source, quality, tier });
     const offset = (page - 1) * limit;
 
     if (!query || query.trim() === '') {
-      return this.getMediaByType(type, page, limit, { source, tier });
+      return this.getMediaByType(type, page, limit, { source, quality, tier });
     }
 
     const searchTerm = query.toLowerCase().trim();
@@ -1287,7 +1175,7 @@ class MediaModel {
       };
     }
 
-    // For now only 1TamilMV publishes curated sections; hdhub4u has its own
+    // Only 1TamilMV publishes curated sections; entries without a match
     // ordering which we fall back to (latest-firstSeenAt) below.
     const sectionLinks = rawData.sections && rawData.sections.oneTamilMv
       ? rawData.sections.oneTamilMv[sectionName]
@@ -1379,5 +1267,6 @@ class MediaModel {
 const instance = new MediaModel();
 instance.SUPPORTED_SOURCES = SUPPORTED_SOURCES;
 instance.QUALITY_ORDER = QUALITY_ORDER;
+instance.qualityGroupOf = qualityGroupOf;
 instance.CACHE_KEYS = CACHE_KEYS;
 module.exports = instance;

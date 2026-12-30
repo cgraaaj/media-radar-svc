@@ -20,9 +20,6 @@ const router = express.Router();
 const logger = require('../config/logger');
 
 const DEFAULT_WEBHOOK_URL = 'https://n8n.cgraaaj.in/webhook/submit-torrent';
-// Direct-link notifier: resolves an hdhub4u ad-gated URL and pushes the fresh
-// short-lived download link to Discord/Telegram (n8n media-radar-direct-notify).
-const DEFAULT_NOTIFY_WEBHOOK_URL = 'https://n8n.cgraaaj.in/webhook/resolve-notify';
 const REQUEST_TIMEOUT_MS = Number(process.env.WEBHOOK_TIMEOUT_MS || 10000);
 
 /**
@@ -93,23 +90,6 @@ async function proxyToWebhook(targetUrl, req, res, logLabel) {
  */
 router.post('/request-movie', (req, res) =>
   proxyToWebhook(process.env.N8N_WEBHOOK_URL || DEFAULT_WEBHOOK_URL, req, res, 'request-movie'),
-);
-
-/**
- * POST /api/webhooks/notify-direct
- *
- * Forwards an hdhub4u direct (ad-gated) file to the n8n direct-notify flow,
- * which resolves the redirector to a fresh download link and posts it to
- * Discord/Telegram. The resolve happens downstream (in n8n -> cold-radar) so
- * the short-lived token is minted as close to delivery as possible.
- */
-router.post('/notify-direct', (req, res) =>
-  proxyToWebhook(
-    process.env.N8N_NOTIFY_WEBHOOK_URL || DEFAULT_NOTIFY_WEBHOOK_URL,
-    req,
-    res,
-    'notify-direct',
-  ),
 );
 
 module.exports = router;

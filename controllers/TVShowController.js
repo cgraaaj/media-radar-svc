@@ -7,7 +7,13 @@ const MovieController = require('./MovieController');
 function sanitizeTier(raw, fallback) {
   if (!raw) return fallback;
   const t = String(raw).toLowerCase();
-  return (t === 'hot' || t === 'cold' || t === 'warm') ? t : fallback;
+  return (t === 'hot' || t === 'cold') ? t : fallback;
+}
+
+function sanitizeQuality(raw) {
+  if (!raw) return null;
+  const q = String(raw).toLowerCase();
+  return (q === 'best' || q === 'other') ? q : null;
 }
 
 // Share the same in-process response cache as MovieController — one ring to
@@ -20,25 +26,26 @@ const responseCache = MovieController.responseCache;
 const resolveSource = MovieController.resolveSource;
 
 class TVShowController {
-  // Get TV shows with pagination (default tier: COLD = "all" catalog)
+  // Get TV shows with pagination (default tier: HOT = "Latest" catalog)
   async getTVShows(req, res) {
     try {
       const page = parseInt(req.query.page) || 1;
       const limit = parseInt(req.query.limit) || 20;
       const source = resolveSource(req.query.source);
       const language = req.query.language || null;
-      const tier = sanitizeTier(req.query.tier, 'cold');
+      const tier = sanitizeTier(req.query.tier, 'hot');
+      const quality = sanitizeQuality(req.query.quality);
       const bypassCache = req.query.noCache === '1' || req.headers['cache-control'] === 'no-cache';
 
-      console.log(`TV Show API request - Page: ${page}, Limit: ${limit}, Tier: ${tier}${source ? `, Source: ${source}` : ''}${language ? `, Language: ${language}` : ''}`);
+      console.log(`TV Show API request - Page: ${page}, Limit: ${limit}, Tier: ${tier}${source ? `, Source: ${source}` : ''}${language ? `, Language: ${language}` : ''}${quality ? `, Quality: ${quality}` : ''}`);
 
       const startTime = Date.now();
-      const result = await MediaModel.getMediaByType('tvshows', page, limit, { language, source, tier });
+      const result = await MediaModel.getMediaByType('tvshows', page, limit, { language, source, quality, tier });
 
       const effectiveTier = result.metadata?.tier || tier;
       const cacheKey = result.metadata?.cacheKey;
       const version = result.metadata?.cacheMetadata?.lastUpdated;
-      const rcKey = ResponseCache.buildKey('tvshows:list', { page, limit, language, source, tier: effectiveTier, v: version });
+      const rcKey = ResponseCache.buildKey('tvshows:list', { page, limit, language, source, quality, tier: effectiveTier, v: version });
 
       const loader = async () => {
         const transformedTVShows = await MediaService.transformMediaEntries(
@@ -133,18 +140,19 @@ class TVShowController {
       const page = parseInt(req.query.page) || 1;
       const limit = parseInt(req.query.limit) || 20;
       const source = resolveSource(req.query.source);
-      const tier = sanitizeTier(req.query.tier, 'cold');
+      const tier = sanitizeTier(req.query.tier, 'hot');
+      const quality = sanitizeQuality(req.query.quality);
       const bypassCache = req.query.noCache === '1' || req.headers['cache-control'] === 'no-cache';
 
       console.log(`🔍 TV show search request - Query: "${query}", Page: ${page}, Limit: ${limit}, Tier: ${tier}${source ? `, Source: ${source}` : ''}`);
 
       const startTime = Date.now();
-      const result = await MediaModel.searchMedia('tvshows', query, page, limit, { source, tier });
+      const result = await MediaModel.searchMedia('tvshows', query, page, limit, { source, quality, tier });
 
       const effectiveTier = result.metadata?.tier || tier;
       const cacheKey = result.metadata?.cacheKey;
       const version = result.metadata?.cacheMetadata?.lastUpdated;
-      const rcKey = ResponseCache.buildKey('tvshows:search', { q: query, page, limit, source, tier: effectiveTier, v: version });
+      const rcKey = ResponseCache.buildKey('tvshows:search', { q: query, page, limit, source, quality, tier: effectiveTier, v: version });
 
       const loader = async () => {
         const transformedTVShows = await MediaService.transformMediaEntries(

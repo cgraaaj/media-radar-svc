@@ -266,7 +266,7 @@ class MediaService {
   //
   // Output shape (per file):
   //   {
-  //     source: "hdhub4u" | "1tamilmv",
+  //     source: "1tamilmv",
   //     kind:   "direct" | "torrent" | "magnet",
   //     filename, originalFilename, size, sizeSource,
   //     href,                 // best action URL: finalUrl | torrentUrl | magnet | originalUrl
@@ -277,7 +277,7 @@ class MediaService {
   //     postUrl, postTitle,   // origin post on the source site
   //     language, releaseYear,
   //     posterUrl, addedAt,
-  //     sourceLabel,          // "HDHub4u" / "1TamilMV" for display
+  //     sourceLabel,          // "1TamilMV" for display
   //     season, episode, episodeRange (for TV shows)
   //   }
   // -------------------------------------------------------------------------
@@ -287,10 +287,7 @@ class MediaService {
     const kind = rawFile.kind ||
       (rawFile.magnet ? 'magnet' : (rawFile.torrentUrl ? 'torrent' : 'direct'));
 
-    const source = rawFile.source ||
-      (rawFile.torrentUrl && /1tamilmv/i.test(rawFile.torrentUrl) ? '1tamilmv' :
-       rawFile.magnet && /1tamilmv/i.test(rawFile.magnet) ? '1tamilmv' :
-       'hdhub4u');
+    const source = rawFile.source || '1tamilmv';
 
     const filename = rawFile.filename || rawFile.name || null;
     const rawSize = rawFile.size;
@@ -298,7 +295,7 @@ class MediaService {
     const processed = {
       source,
       kind,
-      sourceLabel: source === '1tamilmv' ? '1TamilMV' : (source === 'hdhub4u' ? 'HDHub4u' : source),
+      sourceLabel: source === '1tamilmv' ? '1TamilMV' : source,
       filename: filename ? cleanFilename(filename) : (rawFile.label || rawFile.pageTitle || 'Unknown'),
       originalFilename: filename,
       size: formatFileSize(rawSize) || (filename ? extractSizeFromFilename(filename) : 'Unknown'),
@@ -457,7 +454,7 @@ class MediaService {
    *     downloadOptions:  { "4k": [file,…], "1080p": [...] ... },
    *     downloadLanguages:{ available: [] },
    *     totalFiles, moviePosterUrl,
-   *     availableSources: ["hdhub4u","1tamilmv"],
+   *     availableSources: ["1tamilmv"],
    *     availableKinds:   ["direct","torrent","magnet"]
    *   }
    *
@@ -511,12 +508,16 @@ class MediaService {
         // Pair torrent/magnet siblings from the same source so the UI can show
         // both buttons on a single row. Matching is done by info_hash.
         const paired = this.pairTorrentMagnet(files);
+        // Collapse re-uploads / host-rotated mirrors that look identical in
+        // the modal (same infohash or same release filename). Without this,
+        // titles with many 1tamilmv topics balloon to 100+ near-duplicate rows.
+        const deduped = this.dedupePairedFiles(paired);
         // For TV shows, order episodes deterministically (latest first) instead
         // of leaving them in crawl/post order, which appears jumbled.
         if (mediaType === 'tvshow') {
-          this.sortTvEpisodes(paired);
+          this.sortTvEpisodes(deduped);
         }
-        downloadOptions[quality] = paired;
+        downloadOptions[quality] = deduped;
       }
     }
 
@@ -548,14 +549,24 @@ class MediaService {
     const consumedHashes = new Set();
     for (const f of files) {
       if (f.kind === 'torrent' && f.torrentUrl) {
-        // Try to pair with a magnet by filename-derived info_hash (best-effort: match by filename)
-        const sameName = Array.from(magnetByHash.entries()).find(([, m]) =>
-          m.originalFilename && f.originalFilename &&
-          m.originalFilename.replace(/\.torrent$/i, '') === f.originalFilename.replace(/\.torrent$/i, '')
-        );
-        if (sameName) {
-          f.magnetLink = sameName[1].magnetLink;
-          consumedHashes.add(sameName[0]);
+        // Prefer infohash pairing; fall back to filename for .torrent-only posts.
+        const torrentHash = f.magnetLink
+          ? (f.magnetLink.match(/btih:([a-fA-F0-9]{40})/i) || [])[1]
+          : null;
+        let pairedMagnet = torrentHash
+          ? magnetByHash.get(torrentHash.toLowerCase())
+          : null;
+        if (!pairedMagnet) {
+          const sameName = Array.from(magnetByHash.entries()).find(([, m]) =>
+            m.originalFilename && f.originalFilename &&
+            m.originalFilename.replace(/\.torrent$/i, '') === f.originalFilename.replace(/\.torrent$/i, '')
+          );
+          if (sameName) pairedMagnet = sameName[1];
+        }
+        if (pairedMagnet) {
+          const hashMatch = pairedMagnet.magnetLink.match(/btih:([a-fA-F0-9]{40})/i);
+          f.magnetLink = pairedMagnet.magnetLink;
+          if (hashMatch) consumedHashes.add(hashMatch[1].toLowerCase());
         }
         merged.push(f);
       } else if (f.kind === 'magnet') {
@@ -570,6 +581,82 @@ class MediaService {
       if (!consumedHashes.has(hash)) merged.push(m);
     }
     return merged;
+  }
+
+  /**
+   * Collapse paired download rows that represent the same release.
+   *
+   * Redis/MediaModel already de-dupes by URL/attachment id, but the same
+   * encode is often re-posted under a new attachment id (or only as a magnet)
+   * with an identical filename. The download modal would otherwise list the
+   * same row twice (and inflate "N files available").
+   *
+   * Identity (strongest first):
+   *   1. magnet info_hash
+   *   2. normalized display/original filename
+   *
+   * When colliding, keep the richer row (torrent+magnet > known size > newer).
+   */
+  dedupePairedFiles(files) {
+    if (!Array.isArray(files) || files.length < 2) return files;
+
+    const score = (f) => {
+      let s = 0;
+      if (f.torrentUrl) s += 4;
+      if (f.magnetLink) s += 4;
+      if (f.href && f.href !== '#') s += 2;
+      if (f.size && f.size !== 'Unknown') s += 2;
+      if (f.finalUrl) s += 1;
+      const ts = Date.parse(f.addedAt || 0) || 0;
+      return s * 1e13 + ts; // size/completeness dominates; recency breaks ties
+    };
+
+    const identityOf = (f) => {
+      const magnet = f.magnetLink || '';
+      const hash = (magnet.match(/btih:([a-fA-F0-9]{40})/i) || [])[1];
+      if (hash) return `hash:${hash.toLowerCase()}`;
+
+      const name = (f.originalFilename || f.filename || '')
+        .replace(/\.torrent$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      if (name) return `name:${name}`;
+      return null;
+    };
+
+    const bestById = new Map();
+    const passthrough = [];
+    for (const f of files) {
+      if (!f) continue;
+      const id = identityOf(f);
+      if (!id) {
+        passthrough.push(f);
+        continue;
+      }
+      const prev = bestById.get(id);
+      if (!prev) {
+        bestById.set(id, { ...f });
+        continue;
+      }
+      // Merge complementary URLs onto the richer row.
+      const preferNew = score(f) >= score(prev);
+      const keep = preferNew ? { ...f } : { ...prev };
+      const drop = preferNew ? prev : f;
+      if (!keep.magnetLink && drop.magnetLink) keep.magnetLink = drop.magnetLink;
+      if (!keep.torrentUrl && drop.torrentUrl) {
+        keep.torrentUrl = drop.torrentUrl;
+        if (keep.kind === 'magnet') keep.kind = 'torrent';
+      }
+      if ((!keep.size || keep.size === 'Unknown') && drop.size && drop.size !== 'Unknown') {
+        keep.size = drop.size;
+        keep.sizeSource = drop.sizeSource;
+      }
+      if (!keep.href || keep.href === '#') keep.href = drop.href || keep.href;
+      bestById.set(id, keep);
+    }
+
+    return [...bestById.values(), ...passthrough];
   }
 
   // -------------------------------------------------------------------------

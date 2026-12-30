@@ -122,7 +122,7 @@ ipAllowList:
 vault:
   enabled: true
   path: "kv-v2"
-  addr: "http://hashicorpvault-agent-injector.hashicorp.svc.cluster.local:8200"
+  addr: "http://hashicorpvault.hashicorpvault.svc:8200"
   auth:
     role: "mediaradar-svc-role"
   agent:

@@ -8,7 +8,6 @@
  *   - Set `Cache-Control` appropriate to the tier:
  *       * hot    -> short max-age (minutes), stale-while-revalidate (minutes)
  *       * cold   -> long max-age (hours),    stale-while-revalidate (hours)
- *       * warm   -> middle ground
  *   - Never cache responses that contain user-specific or error data.
  *
  * Usage:
@@ -19,7 +18,6 @@
 // Per-tier cache budgets. Tuned to be conservative.
 const TIER_POLICY = {
   hot:    { maxAge: 60,    swr: 120 },  // 1 min fresh + 2 min stale
-  warm:   { maxAge: 300,   swr: 900 },  // 5 min fresh + 15 min stale
   cold:   { maxAge: 1800,  swr: 7200 }, // 30 min fresh + 2 h stale
   legacy: { maxAge: 300,   swr: 600 },  // 5 min fresh + 10 min stale
 };

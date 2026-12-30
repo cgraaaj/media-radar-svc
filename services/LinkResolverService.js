@@ -60,7 +60,7 @@ const KNOWN_HOSTS_REFRESH_MS = Number(process.env.LINK_RESOLVE_HOSTS_REFRESH_MS 
  */
 const FALLBACK_ALLOWED_HOST_FRAGMENTS = Object.freeze([
   'hubdrive.', 'hubcdn.', 'gadgetsweb.', 'cryptoinsights.', 'hubcloud.',
-  'hdstream4u.', 'hubstream.', '4khdhub.', 'hblinks.', 'hubrouting.',
+  'hubstream.', 'hblinks.', 'hubrouting.',
   'gamerxyt.',
 ]);
 
@@ -343,12 +343,12 @@ class LinkResolverService {
    *   * Synchronous on purpose: the user is staring at a spinner, so the
    *     response carries the actual newLinks count rather than queuing
    *     fire-and-forget work like the /resolve auto-recovery does.
-   *   * Cheap: one upstream request to hdhub4u + parse. Bounded by the
+   *   * Cheap: one upstream post-page request + parse. Bounded by the
    *     route-level rate limit in linksRoutes.js.
    *
    * Caveats / non-goals:
-   *   * Only works for hdhub4u catalog rows (1tamilmv files don't have a
-   *     re-walkable parent post — each magnet is its own forum thread).
+   *   * Only works for catalog rows that carry a re-walkable parent post
+   *     (each 1tamilmv magnet is its own forum thread).
    *     Cold-radar returns ``{found: false, error: 'post_url_missing_or_unsupported'}``.
    *   * Doesn't refresh Redis cache. The next hot/cold sweep (or a
    *     manual /admin/materialize) picks up the new rows.

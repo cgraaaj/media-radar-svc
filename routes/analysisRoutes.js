@@ -88,7 +88,6 @@ router.get('/cache-tiers', async (req, res) => {
       routing: {
         latestSection: { tier: 'hot', key: MediaModel.CACHE_KEYS.hot, purpose: 'Top Releases / Recently Added' },
         allSection: { tier: 'cold', key: MediaModel.CACHE_KEYS.cold, purpose: 'Movies / TV Shows paginated catalog + search' },
-        unionView: { tier: 'warm', key: 'media_radar_cache:warm (virtual)', purpose: 'Union of hot ∪ cold (app-side merged, SWR-cached)' },
         legacyFallback: { tier: 'legacy', key: MediaModel.CACHE_KEYS.legacy, purpose: 'Fallback when :hot/:cold are missing' },
       },
       ...describe,

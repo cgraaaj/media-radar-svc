@@ -3,7 +3,8 @@ const cors = require('cors');
 require('dotenv').config();
 
 // Import modules
-const { isConnected, redisClient } = require('./config/database');
+const db = require('./config/database');
+const { isConnected } = db;
 const movieRoutes = require('./routes/movieRoutes');
 const tvShowRoutes = require('./routes/tvShowRoutes');
 const analysisRoutes = require('./routes/analysisRoutes');
@@ -121,9 +122,12 @@ const HOST = process.env.HOST || '0.0.0.0';
 const server = app.listen(PORT, HOST, () => {
   logger.info(`Server running`, { url: `http://${HOST}:${PORT}`, env: process.env.NODE_ENV || 'development' });
   logger.info('Redis status', { connected: isConnected() });
-  if (redisClient) {
-    redisClient.on('ready', () => logger.info('Redis status', { connected: true }));
-    redisClient.on('end', () => logger.info('Redis status', { connected: false }));
+  // Access through the getter: the client is created asynchronously and is
+  // swapped on credential reloads, so a destructured reference is stale.
+  const initialClient = db.redisClient;
+  if (initialClient) {
+    initialClient.on('ready', () => logger.info('Redis status', { connected: true }));
+    initialClient.on('end', () => logger.info('Redis status', { connected: false }));
   }
   logger.info('CORS Origins', { origins: allowedOrigins });
   // Boot LinkResolver: fetches the cold-radar /known-hosts allow-list and
@@ -140,8 +144,9 @@ async function shutdown(signal) {
   try {
     logger.warn('Shutting down', { signal });
     server.close(() => logger.info('HTTP server closed'));
-    if (redisClient) {
-      try { await redisClient.quit(); } catch { try { await redisClient.disconnect(); } catch {} }
+    const client = db.redisClient;
+    if (client) {
+      try { await client.quit(); } catch { try { await client.disconnect(); } catch {} }
       logger.info('Redis client closed');
     }
   } catch (e) {
